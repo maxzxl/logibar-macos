@@ -54,8 +54,25 @@ device does not show up or shows a wrong value, please open an issue and attach 
 
 ## Install
 
-LogiBar is built from source. You need macOS 14 or later and Xcode or the Xcode command line
-tools (`xcode-select --install`).
+LogiBar needs macOS 14 or later and runs natively on Apple silicon and Intel Macs.
+
+### Download
+
+1. Download `LogiBar-<version>.zip` from the [latest release](https://github.com/maxzxl/logibar-macos/releases/latest).
+2. Unzip it and move `LogiBar.app` to your Applications folder.
+3. Open it. The first time, macOS blocks it, because the app is not notarized by Apple (that
+   needs a paid Apple Developer account). Open *System Settings › Privacy & Security*, scroll
+   down to the message about LogiBar and click **Open Anyway**.
+
+If you prefer the Terminal, this removes the download flag instead:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/LogiBar.app
+```
+
+### Build from source
+
+You need Xcode or the Xcode command line tools (`xcode-select --install`).
 
 ```bash
 git clone https://github.com/maxzxl/logibar-macos.git
@@ -65,7 +82,8 @@ mv dist/LogiBar.app /Applications/
 open /Applications/LogiBar.app
 ```
 
-`build.sh` creates a universal, ad-hoc signed `dist/LogiBar.app`. It downloads nothing.
+`build.sh` creates a universal, ad-hoc signed `dist/LogiBar.app`. It downloads nothing. An app
+you build yourself opens without the Gatekeeper prompt.
 
 ### Permissions
 
