@@ -1,5 +1,7 @@
 # LogiBar for macOS
 
+[![Download](https://img.shields.io/github/v/release/maxzxl/logibar-macos?label=Download&logo=apple&color=2ea44f)](https://github.com/maxzxl/logibar-macos/releases/latest)
+
 A tiny macOS menu bar app that shows the battery of your Logitech mice, keyboards and headsets.
 It needs no G HUB, no Logi Options+, no background daemon and no dependencies.
 
