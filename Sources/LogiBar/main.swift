@@ -1,8 +1,10 @@
 import AppKit
+import ServiceManagement
 
-// LogiBar             the menu bar app
-// LogiBar --status    prints a line per device and exits: 0 when one has a live reading
-// LogiBar --debug     logs every report to stderr (also with --status)
+// LogiBar                        the menu bar app
+// LogiBar --status               prints a line per device and exits: 0 when one has a live reading
+// LogiBar --debug                logs every report to stderr (also with --status)
+// LogiBar --open-at-login on|off  turns the login item on or off, like the menu item, and exits
 
 let arguments = CommandLine.arguments
 let debug = arguments.contains("--debug")
@@ -12,6 +14,29 @@ func log(_ message: String) {
 }
 
 MainActor.assumeIsolated {
+    if let flag = arguments.firstIndex(of: "--open-at-login") {
+        // Registers this app bundle, so run the binary inside LogiBar.app.
+        let service = SMAppService.mainApp
+        let value = arguments.dropFirst(flag + 1).first
+        do {
+            switch value {
+            case "on": try service.register()
+            case "off": try service.unregister()
+            default: break
+            }
+        } catch {
+            print("Open at login: \(error.localizedDescription)")
+            exit(1)
+        }
+        switch service.status {
+        case .enabled: print("Open at login: on")
+        case .requiresApproval: print("Open at login: waiting for approval in System Settings › General › Login Items")
+        case .notRegistered: print("Open at login: off")
+        default: print("Open at login: not available (run the binary inside LogiBar.app)")
+        }
+        exit(value == "off" || service.status == .enabled ? 0 : 1)
+    }
+
     if arguments.contains("--status") {
         let tracker = Tracker(defaults: nil)
         if debug { tracker.log = log }

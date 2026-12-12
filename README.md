@@ -94,6 +94,12 @@ PRO X Superlight 2 · 84 % · LIGHTSPEED · Connected
 `--status` exits with 0 when at least one device gave a live reading. `--debug` also works with
 the menu bar app and logs to stderr.
 
+To start LogiBar at login without opening the menu, for example from a setup script:
+
+```bash
+/Applications/LogiBar.app/Contents/MacOS/LogiBar --open-at-login on    # or off
+```
+
 ## Compared to logibar
 
 | | [logibar](https://github.com/mryll/logibar) (Linux) | LogiBar (macOS) |
