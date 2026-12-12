@@ -1,0 +1,46 @@
+/* LogiBar, German. The keys are the English texts. */
+
+/* Menu */
+"Show in Menu Bar" = "In der Menüleiste anzeigen";
+"Lowest Charge" = "Niedrigster Ladestand";
+"Show Percentage" = "Prozent in der Menüleiste";
+"Open at Login" = "Beim Anmelden öffnen";
+"Quit LogiBar" = "LogiBar beenden";
+
+/* Messages without a device */
+"Looking for devices…" = "Suche Geräte …";
+"Logitech receivers, cables and headsets" = "Logitech-Empfänger, Kabel und Headsets";
+"No access to USB devices" = "Kein Zugriff auf USB-Geräte";
+"Allow LogiBar under Privacy & Security › Input Monitoring" = "LogiBar unter Datenschutz & Sicherheit › Eingabeüberwachung erlauben";
+"No Logitech device found" = "Kein Logitech-Gerät gefunden";
+"Plug in a receiver, cable or headset" = "Empfänger, Kabel oder Headset anschließen";
+
+/* Device status */
+"Reading…" = "Wird gelesen …";
+"Connecting…" = "Verbindet …";
+"Off" = "Aus";
+"Sleeping" = "Ruhemodus";
+"Battery not readable" = "Akku nicht lesbar";
+"Charging" = "Lädt";
+"Fully charged" = "Voll geladen";
+"Charging error" = "Ladefehler";
+"Connected" = "Verbunden";
+"Receiver" = "Empfänger";
+"Wireless" = "Kabellos";
+
+/* Footer */
+"Updated %@" = "Aktualisiert %@";
+"Last measured %@" = "Zuletzt gemessen %@";
+"at %@" = "um %@";
+"yesterday at %@" = "gestern um %@";
+"on %@" = "am %@";
+"Move the mouse to wake it" = "Maus bewegen, um sie aufzuwecken";
+"Turn the headset on" = "Headset einschalten";
+"Use the device to wake it" = "Gerät benutzen, um es aufzuwecken";
+"The device reports no battery level" = "Das Gerät meldet keinen Ladestand";
+
+/* Names when a device does not tell its own */
+"Logitech mouse" = "Logitech-Maus";
+"Logitech keyboard" = "Logitech-Tastatur";
+"Logitech headset" = "Logitech-Headset";
+"Logitech device" = "Logitech-Gerät";
