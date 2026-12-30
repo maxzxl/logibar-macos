@@ -32,6 +32,25 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(empty.outcome(of: bytes("10 ff 8f 83 b5 09 00")), .error(code: 9, fromReceiver: true))
     }
 
+    func testReceiverErrors() {
+        // Unreachable: connection failed, unknown device, resource error.
+        for code in [0x04, 0x08, 0x09] as [UInt8] {
+            XCTAssertEqual(Transport.error(code: code, fromReceiver: true, centurion: false), .offline)
+        }
+        // An older device without register 0x0d: "invalid address".
+        XCTAssertEqual(Transport.error(code: 0x02, fromReceiver: true, centurion: false), .unsupported)
+        XCTAssertEqual(Transport.error(code: 0x01, fromReceiver: true, centurion: false), .legacy)
+        XCTAssertEqual(Transport.error(code: 0x07, fromReceiver: true, centurion: false), .busy)
+    }
+
+    func testVendorPage() {
+        XCTAssertEqual(HIDPP.vendorPage(primary: 0xff00, others: [0xff00]), 0xff00)
+        // A mouse on Bluetooth, and a headset dongle with its media keys first.
+        XCTAssertEqual(HIDPP.vendorPage(primary: 0x01, others: [0x01, 0x01, 0xff43]), 0xff43)
+        XCTAssertEqual(HIDPP.vendorPage(primary: 0x0c, others: [0x0c, 0xffa0]), 0xffa0)
+        XCTAssertNil(HIDPP.vendorPage(primary: 0x01, others: [0x01, 0x0c]))
+    }
+
     func testUnifiedBattery() {
         let reply = bytes("11 01 06 15 53 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
         let request = Request.call(device: 1, index: 6, function: 1, swid: 5)
@@ -134,6 +153,18 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(HIDPP.modelID(bytes("01 00 00 00 00 00 01 b3 5b 00 00 00 00 00 00 00")), 0xb35b)
     }
 
+    func testSerialAndUnit() {
+        XCTAssertEqual(ReceiverFamily.lightspeed.serialRegister(slot: 1), 0x30)
+        XCTAssertNil(ReceiverFamily.bolt.serialRegister(slot: 1))
+        XCTAssertEqual(HIDPP.serial(bytes("30 1a 2b 3c 4d 00 00 00")), 0x1a2b3c4d)
+        XCTAssertNil(HIDPP.serial(bytes("30 00 00 00 00 00 00 00")))
+        XCTAssertEqual(HIDPP.unitID(bytes("03 12 34 56 78 00 0c 40 a9 c0 9b 00 00")), 0x12345678)
+        // Bolt sends the serial number with the pairing.
+        XCTAssertEqual(HIDPP.pairing(bytes("51 01 34 b3 1a 2b 3c 4d 00 00"), family: .bolt)?.serial, 0x1a2b3c4d)
+        XCTAssertEqual(HIDPP.key(model: 0x40a9, unit: 0x1a2b3c4d), "40a9-1a2b3c4d")
+        XCTAssertEqual(HIDPP.key(model: 0x40a9, unit: nil), "40a9")
+    }
+
     func testKinds() {
         XCTAssertEqual(Kind(pairing: 2), .mouse)
         XCTAssertEqual(Kind(pairing: 9), .mouse)
@@ -152,8 +183,8 @@ final class ProtocolTests: XCTestCase {
     }
 
     func testEvents() {
-        XCTAssertEqual(Event(report: bytes("10 01 41 04 61 a9 40")), .link(slot: 1, up: false))
-        XCTAssertEqual(Event(report: bytes("10 01 41 04 21 a9 40")), .link(slot: 1, up: true))
+        XCTAssertEqual(Event(report: bytes("10 01 41 04 61 a9 40")), .link(slot: 1, up: false, wpid: 0x40a9))
+        XCTAssertEqual(Event(report: bytes("10 01 41 04 21 a9 40")), .link(slot: 1, up: true, wpid: 0x40a9))
         XCTAssertEqual(Event(report: bytes("11 01 06 00 52 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00")),
                        .feature(device: 1, index: 6, function: 0,
                                 payload: [0x52, 0x08] + Array(repeating: 0, count: 14)))
@@ -268,5 +299,9 @@ final class DeviceTests: XCTestCase {
         XCTAssertEqual(snapshot.menuBarDevice(preferring: "gone")?.id, "b35b")
         XCTAssertEqual(Snapshot(state: .ready, devices: [headset]).menuBarDevice(preferring: nil)?.id, "cent-0af7")
         XCTAssertNil(Snapshot(state: .ready, devices: []).menuBarDevice(preferring: nil))
+        // LogiBar 1.0 saved the choice without the number of the unit.
+        headset.id = "40a9-1a2b3c4d"
+        XCTAssertEqual(Snapshot(state: .ready, devices: [keyboard, headset]).menuBarDevice(preferring: "40a9")?.id,
+                       "40a9-1a2b3c4d")
     }
 }

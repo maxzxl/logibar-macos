@@ -15,6 +15,14 @@ enum HIDPP {
     static let hidppWirelessPage = 0xff43
     static let centurionPage = 0xffa0
 
+    /// The vendor page of an interface, nil when it has none. The page comes
+    /// first on receivers and cables. A headset dongle can have its media keys
+    /// first, and Bluetooth has one interface for everything a device does.
+    static func vendorPage(primary: Int, others: [Int]) -> Int? {
+        let pages = [centurionPage, hidppPage, hidppWirelessPage]
+        return pages.contains(primary) ? primary : pages.first(where: others.contains)
+    }
+
     /// Known receivers. Anything else that answers like a receiver is scanned
     /// as `.unknown`, so a new receiver model needs no entry here.
     static let receivers: [Int: ReceiverFamily] = [
@@ -50,6 +58,9 @@ enum HIDPP {
     enum ReceiverError {
         static let invalidSubID: UInt8 = 0x01  // the device speaks HID++ 1.0
         static let busy: UInt8 = 0x07
+        /// Connection failed, unknown device, resource error: the device is
+        /// asleep, off or not paired. The other codes reject the request.
+        static let unreachable: Set<UInt8> = [0x04, 0x08, 0x09]
     }
 }
 
@@ -60,6 +71,10 @@ enum ReceiverFamily: Equatable {
 
     /// Sub-register of receiver info 0xb5 with the pairing of `slot`.
     func pairingRegister(slot: UInt8) -> UInt8 { self == .bolt ? 0x50 + slot : 0x20 + slot - 1 }
+
+    /// Sub-register with the serial number of the device in `slot`; Bolt
+    /// sends it along with the pairing.
+    func serialRegister(slot: UInt8) -> UInt8? { self == .bolt ? nil : 0x30 + slot - 1 }
 
     /// The codename read: sub-register and its parameter byte.
     func codenameRegister(slot: UInt8) -> (sub: UInt8, parameter: UInt8) {
@@ -247,14 +262,15 @@ enum Centurion {
 enum Event: Equatable {
     /// HID++ 1.0 notification 0x41 from a receiver: the link of the device in
     /// `slot` went up (woke, switched on) or down (asleep, off, out of range).
-    case link(slot: UInt8, up: Bool)
+    /// `wpid` tells which device it is, also when it was paired just now.
+    case link(slot: UInt8, up: Bool, wpid: UInt16)
     /// A HID++ 2.0 event (software ID 0) from feature `index` of `device`.
     case feature(device: UInt8, index: UInt8, function: UInt8, payload: [UInt8])
 
     init?(report r: [UInt8]) {
         guard r.count >= 7 else { return nil }
         if r[0] == 0x10, r[2] == 0x41 {
-            self = .link(slot: r[1], up: r[4] & 0x40 == 0)
+            self = .link(slot: r[1], up: r[4] & 0x40 == 0, wpid: UInt16(r[6]) << 8 | UInt16(r[5]))
         } else if r[0] == 0x11, r[2] < 0x80, r[3] & 0x0f == 0 {
             self = .feature(device: r[1], index: r[2], function: r[3] >> 4, payload: Array(r.dropFirst(4)))
         } else {
@@ -274,6 +290,8 @@ struct Battery: Equatable, Codable {
 struct Pairing: Equatable {
     let wpid: UInt16
     let kind: Kind
+    /// Only from a Bolt receiver; the others have a register for it.
+    var serial: UInt32?
 }
 
 extension HIDPP {
@@ -366,17 +384,39 @@ extension HIDPP {
     static func pairing(_ p: [UInt8], family: ReceiverFamily) -> Pairing? {
         let wpid: UInt16
         let nibble: UInt8
+        var serial: UInt32?
         if family == .bolt {
-            guard p.count >= 4 else { return nil }
+            guard p.count >= 8 else { return nil }
             wpid = UInt16(p[3]) << 8 | UInt16(p[2])
             nibble = p[1] & 0x0f
+            serial = identifier(p[4..<8])
         } else {
             guard p.count >= 8 else { return nil }
             wpid = UInt16(p[3]) << 8 | UInt16(p[4])
             nibble = p[7] & 0x0f
         }
         guard wpid != 0 else { return nil }
-        return Pairing(wpid: wpid, kind: Kind(pairing: nibble))
+        return Pairing(wpid: wpid, kind: Kind(pairing: nibble), serial: serial)
+    }
+
+    /// Reply to a serial number read of receiver info 0xb5.
+    static func serial(_ p: [UInt8]) -> UInt32? { p.count >= 5 ? identifier(p[1..<5]) : nil }
+
+    /// DEVICE_INFO getDeviceInfo: the unit ID, which tells two devices of the
+    /// same model apart. It is often, but not always, the serial number that
+    /// the receiver has.
+    static func unitID(_ p: [UInt8]) -> UInt32? { p.count >= 5 ? identifier(p[1..<5]) : nil }
+
+    /// Four bytes as a number; nil for the placeholders 0 and 0xffffffff.
+    private static func identifier(_ bytes: ArraySlice<UInt8>) -> UInt32? {
+        let value = bytes.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+        return value == 0 || value == .max ? nil : value
+    }
+
+    /// The key of a device: its model and, when it is known, the number of
+    /// this one unit.
+    static func key(model: UInt16, unit: UInt32?) -> String {
+        String(format: "%04x", model) + (unit.map { String(format: "-%08x", $0) } ?? "")
     }
 
     /// Reply to a codename read of receiver info 0xb5.

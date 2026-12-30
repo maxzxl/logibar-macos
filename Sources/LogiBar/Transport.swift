@@ -11,6 +11,8 @@ enum HIDError: Error, Equatable {
     case legacy
     /// The device rejects the request, or the reply makes no sense.
     case unsupported
+    /// The device answers, but it has none of the battery features.
+    case noBattery
     case io(IOReturn)
 }
 
@@ -18,24 +20,35 @@ enum HIDError: Error, Equatable {
 /// Bluetooth, or a headset dongle. Requests on a port run one at a time.
 @MainActor
 final class Port {
-    let device: IOHIDDevice
+    /// nil only in the tests.
+    let device: IOHIDDevice?
     let productID: Int
     let usagePage: Int
     /// "USB", "Bluetooth", "Bluetooth Low Energy", …
     let transport: String
     let productName: String?
+    /// Where it is plugged in; tells two dongles of the same model apart.
+    let location: Int
+    /// macOS did not let LogiBar open it.
+    let isDenied: Bool
 
+    /// The write blocks until the device took it. Each port has its own queue,
+    /// so a stuck device holds up neither the menu bar nor the other devices.
+    fileprivate let writer = DispatchQueue(label: "LogiBar.hid.write", qos: .userInitiated)
     fileprivate var pending: Pending?
     fileprivate var locked = false
     fileprivate var waiting: [CheckedContinuation<Void, Never>] = []
     private var lastSWID: UInt8 = 0
 
-    init(device: IOHIDDevice, productID: Int, usagePage: Int, transport: String, productName: String?) {
+    init(device: IOHIDDevice?, productID: Int, usagePage: Int, transport: String = "USB", productName: String? = nil,
+         location: Int = 0, isDenied: Bool = false) {
         self.device = device
         self.productID = productID
         self.usagePage = usagePage
         self.transport = transport
         self.productName = productName
+        self.location = location
+        self.isDenied = isDenied
     }
 
     var isCenturion: Bool { usagePage == HIDPP.centurionPage }
@@ -70,10 +83,10 @@ fileprivate final class Pending: @unchecked Sendable {
 }
 
 /// Finds Logitech's vendor HID collections and talks to them. Everything
-/// runs on the main run loop; only the USB write goes to a worker queue, so
-/// a stuck device can never block the menu bar.
+/// runs on the main run loop except the writes. The tests replace `start`
+/// and `request`.
 @MainActor
-final class Transport {
+class Transport {
     var onAttach: ((Port) -> Void)?
     var onDetach: ((Port) -> Void)?
     /// Every report that does not answer a pending request.
@@ -82,19 +95,26 @@ final class Transport {
 
     private let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
     private var ports: [IOHIDDevice: Port] = [:]
-    private let writer = DispatchQueue(label: "LogiBar.hid.write", qos: .userInitiated)
 
-    /// Starts matching. The result is kIOReturnNotPermitted when macOS denies access.
-    func start() -> IOReturn {
-        // Only the vendor pages. Nothing that types or points is opened.
-        let matching = [HIDPP.hidppPage, HIDPP.hidppWirelessPage, HIDPP.centurionPage].map {
-            [kIOHIDVendorIDKey: HIDPP.vendorID, kIOHIDPrimaryUsagePageKey: $0] as [String: Any]
-        }
-        IOHIDManagerSetDeviceMatchingMultiple(manager, matching as CFArray)
+    /// The interfaces to open. On USB these are the vendor interfaces, also
+    /// behind the media keys of a headset dongle, but never one that types or
+    /// points. On Bluetooth a device has a single interface with all its
+    /// collections, so that one is opened; `normalize` drops what is not HID++.
+    private static var matching: [[String: Any]] {
+        let bluetooth = [kIOHIDTransportBluetoothValue, kIOHIDTransportBluetoothLowEnergyValue, "Bluetooth Low Energy"]
+        return [HIDPP.hidppPage, HIDPP.hidppWirelessPage, HIDPP.centurionPage].flatMap { page -> [[String: Any]] in
+            [[kIOHIDPrimaryUsagePageKey: page],
+             [kIOHIDPrimaryUsagePageKey: kHIDPage_Consumer, kIOHIDDeviceUsagePageKey: page]]
+                + bluetooth.map { [kIOHIDTransportKey: $0, kIOHIDDeviceUsagePageKey: page] }
+        }.map { $0.merging([kIOHIDVendorIDKey: HIDPP.vendorID]) { first, _ in first } }
+    }
+
+    /// Starts matching. Every device arrives at `onAttach`, also a blocked one.
+    func start() {
         let context = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, _, _, device in
+        IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, result, _, device in
             guard let context else { return }
-            MainActor.assumeIsolated { Transport.from(context).attach(device) }
+            MainActor.assumeIsolated { Transport.from(context).attach(device, opened: result) }
         }, context)
         IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
             guard let context else { return }
@@ -106,9 +126,13 @@ final class Transport {
             let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
             MainActor.assumeIsolated { Transport.from(context).receive(report, from: device) }
         }, context)
+        // Opened before it knows any device, the manager opens each one as it
+        // finds it and hands the result to the matching callback.
+        let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        if result != kIOReturnSuccess { log?(String(format: "IOHIDManagerOpen: 0x%08x", result)) }
+        IOHIDManagerSetDeviceMatchingMultiple(manager, Self.matching as CFArray)
         // Common modes: replies keep arriving while the menu is open.
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        return IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
     }
 
     /// Sends a request and waits for its reply data. A busy or silent device
@@ -153,23 +177,36 @@ final class Transport {
         return nil
     }
 
-    private func attach(_ device: IOHIDDevice) {
-        guard ports[device] == nil else { return }
+    private func attach(_ device: IOHIDDevice, opened: IOReturn) {
+        // An interface that fits two of the rules arrives twice, as two objects.
+        let entry = Self.registryID(device)
+        guard !ports.keys.contains(where: { Self.registryID($0) == entry }) else { return }
         func number(_ key: String) -> Int {
             (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber)?.intValue ?? 0
         }
         func text(_ key: String) -> String? {
             IOHIDDeviceGetProperty(device, key as CFString) as? String
         }
-        let page = number(kIOHIDPrimaryUsagePageKey)
+        let pairs = IOHIDDeviceGetProperty(device, kIOHIDDeviceUsagePairsKey as CFString) as? [[String: Any]] ?? []
+        guard let page = HIDPP.vendorPage(primary: number(kIOHIDPrimaryUsagePageKey),
+                                          others: pairs.compactMap { $0[kIOHIDDeviceUsagePageKey] as? Int }) else { return }
         // HID++ needs long reports (20 bytes), Centurion its 64-byte frames.
         let needed = page == HIDPP.centurionPage ? Centurion.frameLength : 20
         guard number(kIOHIDMaxOutputReportSizeKey) >= needed else { return }
         let port = Port(device: device, productID: number(kIOHIDProductIDKey), usagePage: page,
-                        transport: text(kIOHIDTransportKey) ?? "USB", productName: text(kIOHIDProductKey))
+                        transport: text(kIOHIDTransportKey) ?? "USB", productName: text(kIOHIDProductKey),
+                        location: number(kIOHIDLocationIDKey),
+                        isDenied: opened == kIOReturnNotPermitted || opened == kIOReturnNotPrivileged)
         ports[device] = port
         log?(String(format: "+ %04x page %04x %@ \"%@\"", port.productID, page, port.transport, port.productName ?? ""))
+        if opened != kIOReturnSuccess { log?(String(format: "%04x: could not be opened: 0x%08x", port.productID, opened)) }
         onAttach?(port)
+    }
+
+    private static func registryID(_ device: IOHIDDevice) -> UInt64 {
+        var id: UInt64 = 0
+        IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(device), &id)
+        return id
     }
 
     private func detach(_ device: IOHIDDevice) {
@@ -195,26 +232,26 @@ final class Transport {
         }
     }
 
-    private static func error(code: UInt8, fromReceiver: Bool, centurion: Bool) -> HIDError {
+    nonisolated static func error(code: UInt8, fromReceiver: Bool, centurion: Bool) -> HIDError {
         if centurion { return fromReceiver ? .offline : .unsupported }
         if fromReceiver {
             switch code {
             case HIDPP.ReceiverError.busy: return .busy
             case HIDPP.ReceiverError.invalidSubID: return .legacy
-            default: return .offline
+            default: return HIDPP.ReceiverError.unreachable.contains(code) ? .offline : .unsupported
             }
         }
         return code == 0x08 ? .busy : .unsupported   // HID++ 2.0: 8 is busy
     }
 
     private func exchange(_ request: Request, on port: Port, timeout: TimeInterval) async throws -> [UInt8] {
+        guard let device = port.device else { throw HIDError.offline }
         log?("→ " + Self.hex(request.bytes))
         return try await withCheckedThrowingContinuation { continuation in
             let pending = Pending(request, continuation)
             port.pending = pending
-            let device = port.device
             let bytes = request.bytes
-            writer.async {
+            port.writer.async {
                 let result = IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, CFIndex(bytes[0]),
                                                   bytes, bytes.count)
                 guard result != kIOReturnSuccess else { return }

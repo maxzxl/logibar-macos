@@ -18,15 +18,22 @@ MainActor.assumeIsolated {
         // Registers this app bundle, so run the binary inside LogiBar.app.
         let service = SMAppService.mainApp
         let value = arguments.dropFirst(flag + 1).first
+        var isOn: Bool { service.status == .enabled || service.status == .requiresApproval }
         do {
             switch value {
             case "on": try service.register()
             case "off": try service.unregister()
             default: break
             }
-        } catch {
+        } catch where isOn != (value == "on") {
             print("Open at login: \(error.localizedDescription)")
             exit(1)
+        } catch {
+            // It was on or off already, which macOS reports as an error.
+        }
+        if value == "off" {
+            print("Open at login: off")
+            exit(0)
         }
         switch service.status {
         case .enabled: print("Open at login: on")
@@ -34,33 +41,30 @@ MainActor.assumeIsolated {
         case .notRegistered: print("Open at login: off")
         default: print("Open at login: not available (run the binary inside LogiBar.app)")
         }
-        exit(value == "off" || service.status == .enabled ? 0 : 1)
+        exit(service.status == .enabled ? 0 : 1)
     }
 
     if arguments.contains("--status") {
         let tracker = Tracker(defaults: nil)
         if debug { tracker.log = log }
         func finish(_ snapshot: Snapshot) -> Never {
-            if snapshot.devices.isEmpty {
-                print(snapshot.state == .denied ? "No access to USB devices" : "No Logitech device found")
-            }
             for device in snapshot.devices { print(device.summary) }
+            if snapshot.state == .denied {
+                print("No access to a Logitech device; allow it under Privacy & Security › Input Monitoring")
+            } else if snapshot.devices.isEmpty {
+                print("No Logitech device found")
+            }
             exit(snapshot.devices.contains { $0.status == .live } ? 0 : 1)
         }
         // Done when every device has answered, one way or the other.
-        tracker.onChange = { snapshot in
-            if snapshot.state == .denied { finish(snapshot) }
-            if snapshot.state == .ready,
-               !snapshot.devices.contains(where: { $0.status == .reading || $0.status == .waking }) {
-                // Another device may still be on its way; wait a moment for it.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    let latest = tracker.snapshot
-                    if !latest.devices.contains(where: { $0.status == .reading || $0.status == .waking }) {
-                        finish(latest)
-                    }
-                }
+        let check = Timer(timeInterval: 0.1, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                let snapshot = tracker.snapshot
+                let isWaiting = snapshot.devices.contains { $0.status == .reading || $0.status == .waking }
+                if !tracker.isBusy, !isWaiting { finish(snapshot) }
             }
         }
+        RunLoop.main.add(check, forMode: .common)
         tracker.start()
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { finish(tracker.snapshot) }
         RunLoop.main.run()
