@@ -10,7 +10,7 @@
 /* Messages without a device */
 "Looking for devices…" = "Suche Geräte …";
 "Logitech receivers, cables and headsets" = "Logitech-Empfänger, Kabel und Headsets";
-"No access to USB devices" = "Kein Zugriff auf USB-Geräte";
+"No access to a Logitech device" = "Kein Zugriff auf ein Logitech-Gerät";
 "Allow LogiBar under Privacy & Security › Input Monitoring" = "LogiBar unter Datenschutz & Sicherheit › Eingabeüberwachung erlauben";
 "No Logitech device found" = "Kein Logitech-Gerät gefunden";
 "Plug in a receiver, cable or headset" = "Empfänger, Kabel oder Headset anschließen";

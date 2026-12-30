@@ -48,7 +48,7 @@ and reads the battery feature it finds. In practice:
 | USB cable | The same devices while they charge | as above | Implemented |
 | Unifying receiver (`c52b`, `c532`) | MX Master 2S, M720, K series | HID++ 2.0, or HID++ 1.0 registers `0x0d`/`0x07` | Implemented, untested |
 | Bolt receiver (`c548`) | MX Master 3S, MX Keys S | HID++ 2.0 | Implemented, untested |
-| Bluetooth | Devices that expose HID++ over Bluetooth | HID++ 2.0 | Implemented, untested |
+| Bluetooth | Devices that expose HID++ over Bluetooth ([needs a permission](#permissions)) | HID++ 2.0 | Implemented, untested |
 | HID++ headset dongles | G533, G733, G935, G535, PRO X Wireless | `0x1004`, `0x1000`, `0x1f20` (voltage) | Implemented, untested |
 | Centurion headsets | PRO X 2 LIGHTSPEED (`0af7`) and newer models on the same protocol | Battery feature `0x0104` through the receiver's bridge | Implemented, untested |
 
@@ -91,11 +91,17 @@ you build yourself opens without the Gatekeeper prompt.
 
 ### Permissions
 
-LogiBar opens only Logitech's vendor HID interfaces (usage pages `0xff00`, `0xff43` and
-`0xffa0`). It never opens the keyboard or pointer interfaces, so it cannot see what you type or
-where you move the mouse, and macOS normally does not ask for Input Monitoring. If your Mac
-blocks access anyway, the menu tells you; allow LogiBar under *Privacy & Security › Input
-Monitoring*.
+On receivers, cables and headset dongles, LogiBar opens only the interfaces with Logitech's vendor
+collections (usage pages `0xff00`, `0xff43` and `0xffa0`). It leaves the keyboard and pointer
+interfaces alone, so it does not see what you type or where you move the mouse, and macOS normally
+does not ask for Input Monitoring.
+
+A **Bluetooth** device has a single interface for everything, so LogiBar has to open that one.
+macOS may ask for Input Monitoring then. LogiBar looks only at the HID++ reports and drops all
+others unread. If you decline, your other devices still work.
+
+If your Mac blocks a device, the menu tells you. Allow LogiBar under *Privacy & Security › Input
+Monitoring* and start it again.
 
 On a receiver, LogiBar turns on two notification flags, "wireless link changes" and "software
 present". Solaar and logibar set the same flags. LogiBar reads the register first and keeps
@@ -142,8 +148,9 @@ To start LogiBar at login without opening the menu, for example from a setup scr
   with G HUB or other tools.
 - `Tracker.swift` reads the pairing slots of each receiver and probes cables, Bluetooth devices
   and headset dongles directly. It finds the battery feature of each device and listens for link
-  and battery events. A device on its cable and in its receiver slot report the same model ID,
-  so they become one row.
+  and battery events. A device on its cable and in its receiver slot report the same model and
+  unit ID, so they become one row, while two devices of the same model keep a row each. A port
+  that does not answer, like the dongle of a headset that is off, is tried again every minute.
 - `Protocol.swift` only encodes and decodes. `swift test` checks it with byte sequences captured
   from real hardware.
 - `AppController.swift` and `DeviceView.swift` draw the status item and the menu.

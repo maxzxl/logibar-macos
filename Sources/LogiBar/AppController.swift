@@ -73,7 +73,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updatePicker(snapshot)
 
         guard let button = item?.button else { return }
-        let device = snapshot.state == .ready ? snapshot.menuBarDevice(preferring: pinned) : nil
+        let device = snapshot.menuBarDevice(preferring: pinned)
         let battery = device?.battery
         button.image = Icons.status(kind: device?.kind ?? .mouse, percent: battery?.percent,
                                     charging: battery?.charge == .charging)
@@ -87,17 +87,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.title = ""
         }
         button.appearsDisabled = device?.isStale() ?? true
-        let summary = snapshot.devices.isEmpty ? Self.message(snapshot).title
-            : snapshot.devices.map(\.summary).joined(separator: "\n")
+        var lines = snapshot.devices.map(\.summary)
+        if Self.showsMessage(snapshot) { lines.append(Self.message(snapshot).title) }
+        let summary = lines.joined(separator: "\n")
         button.toolTip = summary
         button.setAccessibilityLabel(summary)
     }
 
-    /// One row per device, or one message row while there is none.
+    /// One row per device, and a message row while there is none or one is blocked.
     private func updateRows(_ snapshot: Snapshot) {
-        let contents: [DeviceView.Content] = snapshot.devices.isEmpty
-            ? [.message(title: Self.message(snapshot).title, detail: Self.message(snapshot).detail)]
-            : snapshot.devices.map { .device($0) }
+        var contents: [DeviceView.Content] = snapshot.devices.map { .device($0) }
+        if Self.showsMessage(snapshot) {
+            let message = Self.message(snapshot)
+            contents.append(.message(title: message.title, detail: message.detail))
+        }
         while rows.count > contents.count { menu.removeItem(rows.removeLast()) }
         let now = Date()
         for (i, content) in contents.enumerated() {
@@ -118,7 +121,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         submenu.removeAllItems()
         let automatic = NSMenuItem(title: L("Lowest Charge"), action: #selector(pick(_:)), keyEquivalent: "")
         automatic.target = self
-        automatic.state = pinned == nil || !snapshot.devices.contains { $0.id == pinned } ? .on : .off
+        let chosen = pinned.flatMap(snapshot.device(chosen:))
+        automatic.state = chosen == nil ? .on : .off
         submenu.addItem(automatic)
         submenu.addItem(.separator())
         for device in snapshot.devices {
@@ -126,17 +130,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             entry.target = self
             entry.representedObject = device.id
             entry.image = NSImage(systemSymbolName: Icons.symbol(device.kind), accessibilityDescription: nil)
-            entry.state = device.id == pinned ? .on : .off
+            entry.state = device.id == chosen?.id ? .on : .off
             submenu.addItem(entry)
         }
         // Choosing only makes sense with more than one device.
         pickItem.isHidden = snapshot.devices.count < 2
     }
 
+    private static func showsMessage(_ snapshot: Snapshot) -> Bool {
+        snapshot.devices.isEmpty || snapshot.state == .denied
+    }
+
     private static func message(_ snapshot: Snapshot) -> (title: String, detail: String) {
         switch snapshot.state {
         case .searching: return (L("Looking for devices…"), L("Logitech receivers, cables and headsets"))
-        case .denied: return (L("No access to USB devices"), L("Allow LogiBar under Privacy & Security › Input Monitoring"))
+        case .denied: return (L("No access to a Logitech device"), L("Allow LogiBar under Privacy & Security › Input Monitoring"))
         case .ready: return (L("No Logitech device found"), L("Plug in a receiver, cable or headset"))
         }
     }

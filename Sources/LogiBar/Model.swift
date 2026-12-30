@@ -116,15 +116,22 @@ struct Device: Equatable {
 
 /// Everything the app shows.
 struct Snapshot: Equatable {
+    /// `denied`: macOS blocks at least one device; the others still work.
     enum State: Equatable { case searching, denied, ready }
 
     var state: State
     var devices: [Device]
 
+    /// The device the user chose. LogiBar 1.0 saved only the model, without
+    /// the number of the unit.
+    func device(chosen id: String) -> Device? {
+        devices.first { $0.id == id } ?? devices.first { $0.id.hasPrefix(id + "-") }
+    }
+
     /// The device in the menu bar: the chosen one while it is around, else
     /// the one with the lowest charge, so the device that needs attention shows.
     func menuBarDevice(preferring id: String?) -> Device? {
-        if let id, let chosen = devices.first(where: { $0.id == id }) { return chosen }
+        if let id, let chosen = device(chosen: id) { return chosen }
         let measured = devices.filter { $0.battery != nil }
         return measured.min { ($0.battery!.percent, $0.name) < ($1.battery!.percent, $1.name) } ?? devices.first
     }

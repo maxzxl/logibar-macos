@@ -7,7 +7,7 @@ struct Reading: Codable, Equatable {
 }
 
 /// One way to reach a device. The same device can have two: its receiver
-/// slot and its cable. They share a key, and the menu shows one row.
+/// slot and its cable. `Tracker.key(of:)` joins them to one row.
 @MainActor
 final class Peer {
     enum Route: Equatable {
@@ -21,8 +21,15 @@ final class Peer {
 
     let port: Port
     let route: Route
-    let wpid: UInt16?
     var key: String
+    /// The wireless PID, the same in the receiver slot and on the cable.
+    var model: UInt16?
+    /// The serial number that the receiver has for its slot.
+    var serial: UInt32?
+    /// The unit ID that the device itself reports.
+    var unit: UInt32?
+    /// The device was asked for its unit ID.
+    var identified = false
     var name: String
     var kind: Kind
     /// The name came from the device or its receiver, not a fallback.
@@ -35,14 +42,15 @@ final class Peer {
     /// the event cannot overwrite what the event says.
     var generation = 0
 
-    init(port: Port, route: Route, key: String, name: String?, kind: Kind, wpid: UInt16? = nil) {
+    init(port: Port, route: Route, key: String, name: String?, kind: Kind, model: UInt16? = nil, serial: UInt32? = nil) {
         self.port = port
         self.route = route
         self.key = key
         self.name = name ?? Device.fallbackName(kind)
         self.named = name != nil
         self.kind = kind
-        self.wpid = wpid
+        self.model = model
+        self.serial = serial
     }
 
     var index: UInt8 {
@@ -74,28 +82,35 @@ final class Tracker {
         var notifying = false
         var scanning = false
         var rescan = false
+        /// The last scan got an answer for every slot.
+        var complete = false
         init(port: Port, family: ReceiverFamily) {
             self.port = port
             self.family = family
         }
     }
 
-    private let transport = Transport()
+    private let transport: Transport
     private let defaults: UserDefaults?
     private var ports: Set<ObjectIdentifier> = []
+    /// Ports that macOS does not let LogiBar open.
+    private var denied: Set<ObjectIdentifier> = []
+    /// Ports that gave no answer yet, like the dongle of a headset that is
+    /// off. They are tried again.
+    private var silent: [ObjectIdentifier: (port: Port, tried: Date)] = [:]
     private var setUps = 0
     private var receivers: [ObjectIdentifier: Receiver] = [:]
     private var peers: [Peer] = []
     private var readings: [String: Reading] = [:]
     private var wakeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    private var denied = false
     private var settled = false
     private var timer: Timer?
     private var ticks = 0
 
     /// `defaults` nil keeps nothing between launches.
-    init(defaults: UserDefaults? = .standard) {
+    init(defaults: UserDefaults? = .standard, transport: Transport? = nil) {
         self.defaults = defaults
+        self.transport = transport ?? Transport()
         if let data = defaults?.data(forKey: "readings"),
            let saved = try? JSONDecoder().decode([String: Reading].self, from: data) {
             readings = saved.filter { Date().timeIntervalSince($0.value.date) < Self.readingLifetime }
@@ -106,9 +121,7 @@ final class Tracker {
         transport.onAttach = { [weak self] in self?.attached($0) }
         transport.onDetach = { [weak self] in self?.detached($0) }
         transport.onReport = { [weak self] port, report in self?.handle(report, from: port) }
-        let result = transport.start()
-        denied = result == kIOReturnNotPermitted || result == kIOReturnNotPrivileged
-        if result != kIOReturnSuccess { log?(String(format: "IOHIDManagerOpen: 0x%08x", result)) }
+        transport.start()
 
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -131,50 +144,77 @@ final class Tracker {
         publish()
     }
 
+    /// Devices may still be on their way.
+    var isBusy: Bool {
+        setUps > 0 || receivers.values.contains { $0.scanning } || (!settled && peers.isEmpty)
+    }
+
     /// When the menu opens: read again what is not live and fresh.
     func refresh() {
         for peer in peers {
-            if peer.status == .live, let reading = readings[peer.key],
+            if peer.status == .live, let reading = readings[key(of: peer)],
                Date().timeIntervalSince(reading.date) < 30 { continue }
             Task { await read(peer) }
         }
-        for receiver in receivers.values where !peers.contains(where: { $0.port === receiver.port }) {
-            Task { await scan(receiver) }
-        }
+        scanIncompleteReceivers()
+        retrySilentPorts()
     }
 
     // MARK: Ports
 
     private func attached(_ port: Port) {
         ports.insert(ObjectIdentifier(port))
-        setUps += 1
-        publish()
+        if port.isDenied {
+            denied.insert(ObjectIdentifier(port))
+            publish()
+        } else {
+            setUp(port)
+        }
+    }
+
+    /// Finds out what is behind a port. Only the first try counts as busy, so
+    /// a port that never answers does not keep the menu searching.
+    private func setUp(_ port: Port) {
+        let id = ObjectIdentifier(port)
+        let isFirst = silent.removeValue(forKey: id) == nil
+        if isFirst {
+            setUps += 1
+            publish()
+        }
         Task {
+            var answered = true
             if port.isCenturion {
-                await setUpCenturion(port)
+                answered = await setUpCenturion(port)
             } else if let family = HIDPP.receivers[port.productID] {
                 await setUpReceiver(port, family: family)
             } else {
-                await probeDirect(port)
+                answered = await probeDirect(port)
             }
-            setUps -= 1
+            if !answered, isAttached(port) { silent[id] = (port, Date()) }
+            if isFirst { setUps -= 1 }
             publish()
         }
     }
 
+    private func retrySilentPorts() {
+        for entry in silent.values { setUp(entry.port) }
+    }
+
     private func detached(_ port: Port) {
-        ports.remove(ObjectIdentifier(port))
-        receivers[ObjectIdentifier(port)] = nil
+        let id = ObjectIdentifier(port)
+        ports.remove(id)
+        denied.remove(id)
+        silent[id] = nil
+        receivers[id] = nil
         let gone = peers.filter { $0.port === port }
+        let cables = Set(gone.filter(\.isDirect).map(key(of:)))
         peers.removeAll { $0.port === port }
         for peer in gone { wakeTasks.removeValue(forKey: ObjectIdentifier(peer))?.cancel() }
         // Off its cable, a device goes back to its receiver link.
-        for cable in gone where cable.isDirect {
-            for peer in peers where peer.key == cable.key {
-                peer.generation += 1
-                peer.status = .waking
-                wake(peer)
-            }
+        for peer in peers where cables.contains(key(of: peer)) {
+            peer.generation += 1
+            peer.status = .waking
+            wake(peer)
         }
         publish()
     }
@@ -215,34 +255,49 @@ final class Tracker {
             return
         }
         receiver.scanning = true
-        defer { receiver.scanning = false }
+        defer {
+            receiver.scanning = false
+            publish()
+        }
         let port = receiver.port
         repeat {
             receiver.rescan = false
             var found: [Peer] = []
+            var complete = true
             // A receiver that is not in the table is tried with both layouts.
             let layouts: [ReceiverFamily] = receiver.family == .unknown ? [.unifying, .bolt] : [receiver.family]
             for family in layouts {
                 for slot in 1...family.slots {
-                    let info = Request.readRegister(HIDPP.Register.receiverInfo, long: true,
-                                                    sub: family.pairingRegister(slot: slot))
-                    guard let reply = try? await transport.request({ _ in info }, on: port),
-                          let pairing = HIDPP.pairing(reply, family: family) else { continue }
-                    if let known = peers.first(where: { $0.port === port && $0.index == slot && $0.wpid == pairing.wpid }) {
+                    let known = peer(in: slot, of: port)
+                    let pairing: Pairing?
+                    do {
+                        pairing = try await receiverInfo(family.pairingRegister(slot: slot), of: port)
+                            .flatMap { HIDPP.pairing($0, family: family) }
+                    } catch {
+                        // Without an answer the slot may well be in use: what is known stays.
+                        log?("slot \(slot): \(error)")
+                        complete = false
+                        if let known { found.append(known) }
+                        continue
+                    }
+                    guard let pairing else { continue }
+                    var serial = pairing.serial
+                    if let register = family.serialRegister(slot: slot) {
+                        serial = (try? await receiverInfo(register, of: port)).flatMap(HIDPP.serial)
+                    }
+                    if let known, known.model == pairing.wpid, serial == nil || known.serial == serial {
                         found.append(known)
                         continue
                     }
                     let codename = family.codenameRegister(slot: slot)
-                    let request = Request.readRegister(HIDPP.Register.receiverInfo, long: true,
-                                                       sub: codename.sub, parameter: codename.parameter)
-                    let name = (try? await transport.request({ _ in request }, on: port))
+                    let name = (try? await receiverInfo(codename.sub, parameter: codename.parameter, of: port))
                         .flatMap { HIDPP.codename($0, family: family) }
-                    var key = String(format: "%04x", pairing.wpid)
-                    // Two identical devices on one receiver get a row each.
+                    var key = HIDPP.key(model: pairing.wpid, unit: serial)
+                    // Two devices without a serial number still get a row each.
                     if found.contains(where: { $0.key == key }) { key += "-\(slot)" }
-                    log?(String(format: "slot %d: %@ %04x \"%@\"", slot, pairing.kind.rawValue, pairing.wpid, name ?? "?"))
+                    log?(String(format: "slot %d: %@ %@ \"%@\"", slot, pairing.kind.rawValue, key, name ?? "?"))
                     found.append(Peer(port: port, route: .receiver(slot: slot, family: family), key: key,
-                                      name: name, kind: pairing.kind, wpid: pairing.wpid))
+                                      name: name, kind: pairing.kind, model: pairing.wpid, serial: serial))
                 }
                 if !found.isEmpty {
                     receiver.family = family
@@ -250,6 +305,7 @@ final class Tracker {
                 }
             }
             guard receivers[ObjectIdentifier(port)] === receiver else { return }
+            receiver.complete = complete
             peers.removeAll { peer in peer.port === port && !found.contains { $0 === peer } }
             peers += found.filter { peer in !peers.contains { $0 === peer } }
             publish()
@@ -257,78 +313,158 @@ final class Tracker {
         } while receiver.rescan
     }
 
+    /// Reads a sub-register of the receiver info. nil when the receiver says
+    /// that there is nothing; it throws when the receiver gives no answer.
+    private func receiverInfo(_ sub: UInt8, parameter: UInt8 = 0, of port: Port) async throws -> [UInt8]? {
+        let request = Request.readRegister(HIDPP.Register.receiverInfo, long: true, sub: sub, parameter: parameter)
+        do {
+            return try await transport.request({ _ in request }, on: port)
+        } catch HIDError.offline, HIDError.unsupported, HIDError.legacy {
+            return nil
+        }
+    }
+
+    /// Receivers without a device, and those where a slot gave no answer.
+    private func scanIncompleteReceivers() {
+        for receiver in receivers.values where !receiver.scanning {
+            if !receiver.complete || !peers.contains(where: { $0.port === receiver.port }) {
+                Task { await scan(receiver) }
+            }
+        }
+    }
+
+    private func peer(in slot: UInt8, of port: Port) -> Peer? {
+        peers.first { $0.port === port && $0.index == slot }
+    }
+
     // MARK: Direct devices and headsets
 
     /// A device at index 0xff: on its cable, on Bluetooth, or a headset
     /// dongle. A receiver that is not in the table answers as HID++ 1.0
-    /// there, and is scanned like the known ones.
-    private func probeDirect(_ port: Port) async {
-        let peer = Peer(port: port, route: .direct, key: String(format: "usb-%04x", port.productID),
-                        name: port.productName, kind: .other)
+    /// there, and is scanned like the known ones. False when nothing answers.
+    private func probeDirect(_ port: Port) async -> Bool {
+        let peer = Peer(port: port, route: .direct, key: fallbackKey("usb", port), name: port.productName, kind: .other)
         do {
-            try await describe(peer, updatingKey: true)
+            try await describe(peer)
         } catch HIDError.legacy {
             log?(String(format: "%04x answers like a receiver", port.productID))
             await setUpReceiver(port, family: .unknown)
-            return
+            return true
         } catch {
-            log?(String(format: "%04x: no HID++ 2.0 device (%@)", port.productID, "\(error)"))
-            return
+            log?(String(format: "%04x: no HID++ 2.0 answer (%@)", port.productID, "\(error)"))
+            return false
         }
-        // Wired keyboards and other devices without a battery stay out of the menu.
-        guard case .success(let battery) = await readBattery(peer), isAttached(port) else {
-            log?("\(peer.name): no battery")
-            return
+        await identify(peer)
+        let result = await readBattery(peer)
+        guard isAttached(port) else { return true }
+        log?("\(peer.name) (\(peer.kind.rawValue), key \(peer.key)) on \(port.transport): \(result)")
+        switch result {
+        case .success(let battery):
+            peers.append(peer)
+            record(battery, from: peer)
+        case .failure(.noBattery):
+            break   // Wired keyboards and the like stay out of the menu.
+        case .failure(let error):
+            // It has a battery and cannot tell the charge now, like a headset that is off.
+            guard peer.battery != nil else { return false }
+            peer.status = Self.status(after: error)
+            peers.append(peer)
+            publish()
         }
-        log?("\(peer.name) (\(peer.kind.rawValue), key \(peer.key)) on \(port.transport)")
-        peers.append(peer)
-        record(battery, from: peer)
+        return true
     }
 
     /// The headset sits behind its receiver's bridge, which forwards every
-    /// message. The receiver answers even while the headset is off.
-    private func setUpCenturion(_ port: Port) async {
-        guard let reply = try? await transport.request({
-                  .centurion(index: 0, function: 0, swid: $0, parameters: [0x00, 0x03])
-              }, on: port),
-              let bridge = reply.first, bridge != 0, isAttached(port) else {
-            log?(String(format: "%04x: no Centurion bridge", port.productID))
-            return
+    /// message. The receiver answers even while the headset is off. False when
+    /// it does not.
+    private func setUpCenturion(_ port: Port) async -> Bool {
+        let bridge: UInt8
+        do {
+            bridge = try await transport.request({
+                .centurion(index: 0, function: 0, swid: $0, parameters: [0x00, 0x03])
+            }, on: port).first ?? 0
+        } catch {
+            log?(String(format: "%04x: no Centurion answer (%@)", port.productID, "\(error)"))
+            return false
         }
-        let peer = Peer(port: port, route: .centurion(bridge: bridge), key: String(format: "cent-%04x", port.productID),
+        guard bridge != 0, isAttached(port) else {
+            log?(String(format: "%04x: no Centurion bridge", port.productID))
+            return true
+        }
+        let peer = Peer(port: port, route: .centurion(bridge: bridge), key: fallbackKey("cent", port),
                         name: Self.headsetName(port.productName), kind: .headset)
         log?("\(peer.name): Centurion headset, bridge at \(bridge)")
         peers.append(peer)
         publish()
         await read(peer)
+        return true
     }
 
-    /// DEVICE_NAME (0x0005) for name and kind, DEVICE_INFO (0x0003) for the
-    /// wireless PID, which a device on its cable shares with its receiver slot.
-    private func describe(_ peer: Peer, updatingKey: Bool) async throws {
-        if let index = try await featureIndex(HIDPP.Feature.deviceName, of: peer) {
-            if let type = try? await call(peer, index, 2).first { peer.kind = Kind(deviceType: type) }
-            if let length = try? await call(peer, index, 0).first {
-                var bytes: [UInt8] = []
-                while bytes.count < min(Int(length), 48),
-                      let part = try? await call(peer, index, 1, [UInt8(bytes.count)]), !part.isEmpty {
-                    bytes += part.prefix(Int(length) - bytes.count)
-                }
-                if let name = HIDPP.text(bytes) {
-                    peer.name = name
-                    peer.named = true
+    /// The key of a device without a model ID. A second one of the same model
+    /// at another USB port gets its own.
+    private func fallbackKey(_ prefix: String, _ port: Port) -> String {
+        let key = String(format: "%@-%04x", prefix, port.productID)
+        let isTaken = peers.contains { $0.key == key && $0.port.location != port.location }
+        return isTaken ? key + String(format: "-%08x", port.location) : key
+    }
+
+    /// DEVICE_NAME (0x0005) for name and kind.
+    private func describe(_ peer: Peer) async throws {
+        guard let index = try await featureIndex(HIDPP.Feature.deviceName, of: peer) else { return }
+        if let type = try? await call(peer, index, 2).first { peer.kind = Kind(deviceType: type) }
+        guard let length = try? await call(peer, index, 0).first else { return }
+        var bytes: [UInt8] = []
+        while bytes.count < min(Int(length), 48),
+              let part = try? await call(peer, index, 1, [UInt8(bytes.count)]), !part.isEmpty {
+            bytes += part.prefix(Int(length) - bytes.count)
+        }
+        if let name = HIDPP.text(bytes) {
+            peer.name = name
+            peer.named = true
+        }
+    }
+
+    /// DEVICE_INFO (0x0003) for the unit ID and, on a cable or Bluetooth, the
+    /// wireless PID. Together they tell which receiver slot is the same device.
+    private func identify(_ peer: Peer) async {
+        do {
+            if let index = try await featureIndex(HIDPP.Feature.deviceInfo, of: peer) {
+                let info = try await call(peer, index, 0)
+                peer.unit = HIDPP.unitID(info)
+                if peer.isDirect, let model = HIDPP.modelID(info) {
+                    peer.model = model
+                    peer.key = HIDPP.key(model: model, unit: peer.unit)
                 }
             }
+            peer.identified = true
+        } catch HIDError.unsupported {
+            peer.identified = true
+        } catch {
+            log?("\(peer.name): no unit ID yet (\(error))")   // asked again with the next reading
         }
-        if updatingKey, let index = try? await featureIndex(HIDPP.Feature.deviceInfo, of: peer),
-           let info = try? await call(peer, index, 0), let model = HIDPP.modelID(info) {
-            peer.key = String(format: "%04x", model)
-        }
+    }
+
+    /// The key of the row that a peer belongs to. A cable or a Bluetooth link
+    /// belongs to the receiver slot of the same device: the slot with its unit
+    /// ID, else the only slot of its model that can be it. The receiver's own
+    /// serial number is no help here, some devices report another unit ID.
+    private func key(of peer: Peer) -> String {
+        guard peer.isDirect, let model = peer.model else { return peer.key }
+        let slots = peers.filter { !$0.isDirect && $0.model == model }
+        if let unit = peer.unit, let same = slots.first(where: { $0.unit == unit }) { return same.key }
+        let possible = Set(slots.filter { $0.unit == nil || peer.unit == nil }.map(\.key))
+        return possible.count == 1 ? possible.first! : peer.key
     }
 
     // MARK: Events
 
     private func handle(_ report: [UInt8], from port: Port) {
+        if let entry = silent[ObjectIdentifier(port)] {
+            // Something woke up behind it. The pause keeps a port that reports a
+            // lot and never answers from being tried all the time.
+            if Date().timeIntervalSince(entry.tried) > 10 { setUp(port) }
+            return
+        }
         if port.isCenturion {
             guard let peer = peers.first(where: { $0.port === port }),
                   case let .centurion(bridge) = peer.route,
@@ -346,17 +482,19 @@ final class Tracker {
         }
         guard let event = Event(report: report) else { return }
         switch event {
-        case let .link(slot, up):
+        case let .link(slot, up, wpid):
             guard let receiver = receivers[ObjectIdentifier(port)] else { return }
-            if let peer = peers.first(where: { $0.port === port && $0.index == slot }) {
-                linkChanged(peer, up: up)
-            } else if up {
-                // A device that was paired after the last scan.
-                Task { await scan(receiver) }
+            let known = peer(in: slot, of: port)
+            if let known { linkChanged(known, up: up) }
+            // A device that was paired after the last scan, maybe in place of another.
+            guard up, known == nil || (wpid != 0 && wpid != known?.model) else { return }
+            Task {
+                await scan(receiver)
+                if let peer = peer(in: slot, of: port), peer.status != .live { linkChanged(peer, up: true) }
             }
         case let .feature(device, index, function, payload):
             // Battery features report changes as their event 0.
-            guard function == 0, let peer = peers.first(where: { $0.port === port && $0.index == device }),
+            guard function == 0, let peer = peer(in: device, of: port),
                   let feature = peer.battery, feature.index == index,
                   let battery = HIDPP.battery(feature: feature.feature, payload: payload) else { return }
             log?("\(peer.name): battery event \(battery.percent) % \(battery.charge)")
@@ -400,6 +538,7 @@ final class Tracker {
                 for peer in self.peers where peer.route == .direct || peer.port.isCenturion {
                     Task { await self.read(peer) }
                 }
+                self.retrySilentPorts()
             }
         }
     }
@@ -410,11 +549,8 @@ final class Tracker {
         for peer in peers where everything || readsOften(peer) {
             Task { await read(peer) }
         }
-        if everything {
-            for receiver in receivers.values where !peers.contains(where: { $0.port === receiver.port }) {
-                Task { await scan(receiver) }
-            }
-        }
+        if everything { scanIncompleteReceivers() }
+        retrySilentPorts()
         // An old reading turns stale with time, also when nothing else changed.
         onChange?(snapshot)
     }
@@ -443,11 +579,15 @@ final class Tracker {
         case .failure(let error):
             log?("\(peer.name): \(error)")
             if !failQuietly {
-                peer.status = error == .unsupported ? .unreadable : .asleep
+                peer.status = Self.status(after: error)
                 publish()
             }
             return false
         }
+    }
+
+    private static func status(after error: HIDError) -> Device.Status {
+        error == .unsupported || error == .noBattery ? .unreadable : .asleep
     }
 
     private func readBattery(_ peer: Peer) async -> Result<Battery, HIDError> {
@@ -482,7 +622,7 @@ final class Tracker {
                         }
                     }
                 }
-                guard let feature = peer.battery else { return .failure(.unsupported) }
+                guard let feature = peer.battery else { return .failure(.noBattery) }
                 // UNIFIED_BATTERY getStatus is function 1; the others use 0.
                 let function: UInt8 = feature.feature == HIDPP.Feature.unifiedBattery ? 1 : 0
                 let reply = try await call(peer, feature.index, function)
@@ -490,7 +630,8 @@ final class Tracker {
                     // ADC_MEASUREMENT without its "measured" flag: the headset is off.
                     return .failure(feature.feature == HIDPP.Feature.adcMeasurement ? .offline : .unsupported)
                 }
-                if !peer.named { try? await describe(peer, updatingKey: false) }
+                if !peer.named { try? await describe(peer) }
+                if !peer.identified { await identify(peer) }
                 return .success(battery)
             }
         } catch HIDError.legacy {
@@ -507,10 +648,10 @@ final class Tracker {
             do {
                 let reply = try await transport.request({ _ in .readRegister(register, device: peer.index) }, on: peer.port)
                 if let battery = HIDPP.legacyBattery(register: register, payload: reply) { return .success(battery) }
-            } catch let error as HIDError where error == .offline || error == .timeout {
-                return .failure(error)
+            } catch HIDError.unsupported, HIDError.legacy {
+                continue   // The device does not have this register.
             } catch {
-                continue
+                return .failure(error as? HIDError ?? .unsupported)
             }
         }
         return .failure(.unsupported)
@@ -535,7 +676,7 @@ final class Tracker {
 
     private func record(_ battery: Battery, from peer: Peer) {
         peer.status = .live
-        readings[peer.key] = Reading(battery: battery, date: Date())
+        readings[key(of: peer)] = Reading(battery: battery, date: Date())
         if let defaults, let data = try? JSONEncoder().encode(readings) {
             defaults.set(data, forKey: "readings")
         }
@@ -556,11 +697,13 @@ final class Tracker {
             .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
             .map(\.element)
         var devices: [Device] = []
-        for peer in ordered where !devices.contains(where: { $0.id == peer.key }) {
-            let reading = readings[peer.key].flatMap {
+        for peer in ordered {
+            let key = key(of: peer)
+            if devices.contains(where: { $0.id == key }) { continue }
+            let reading = readings[key].flatMap {
                 Date().timeIntervalSince($0.date) < Self.readingLifetime ? $0 : nil
             }
-            devices.append(Device(id: peer.key, name: Self.displayName(peer.name, kind: peer.kind), kind: peer.kind,
+            devices.append(Device(id: key, name: Self.displayName(peer.name, kind: peer.kind), kind: peer.kind,
                                   status: peer.status, transport: Self.transportLabel(peer),
                                   wired: peer.isDirect && !peer.port.isBluetooth && peer.kind != .headset,
                                   battery: reading?.battery, measured: reading?.date))
@@ -568,8 +711,7 @@ final class Tracker {
         let order = Kind.allCases
         devices.sort { (order.firstIndex(of: $0.kind)!, $0.name) < (order.firstIndex(of: $1.kind)!, $1.name) }
 
-        let busy = !settled || setUps > 0 || receivers.values.contains { $0.scanning }
-        let state: Snapshot.State = denied ? .denied : (devices.isEmpty && busy ? .searching : .ready)
+        let state: Snapshot.State = !denied.isEmpty ? .denied : (devices.isEmpty && isBusy ? .searching : .ready)
         return Snapshot(state: state, devices: devices)
     }
 
